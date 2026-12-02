@@ -282,6 +282,8 @@ export testcase DiagTest_VINWriteWithoutSecurity()
 export testcase DiagTest_ManufacturingDate_Write()
 {
   diagRequest IPC.ECU_Manufacturing_Date_Write req;
+  diagRequest IPC.ECU_Manufacturing_Date_Read  readReq;
+  long year, month, day;
 
   Diag_ResetTestStep();
   Diag_IncrementTestStep();
@@ -306,6 +308,20 @@ export testcase DiagTest_ManufacturingDate_Write()
   {
     TestStepFail(TEST_STEP, "生产日期写入失败");
   }
+
+  //读回确认
+  Diag_IncrementTestStep();
+  TestCaseComment("回读生产日期，校验写入是否生效");
+  if (Diag_SendAndWait(readReq, "Manufacturing date read-back") != 0) return;
+
+  year  = (long)diagGetRespParameter(readReq, "Manufacturing_date_Year");
+  month = (long)diagGetRespParameter(readReq, "Manufacturing_date_Month");
+  day   = (long)diagGetRespParameter(readReq, "Manufacturing_date_Day");
+
+  if (year != MANUFACTURING_DATE[0] || month != MANUFACTURING_DATE[1] || day != MANUFACTURING_DATE[2])
+    TestStepFail(TEST_STEP, "回读 %02d-%02d-%02d 与写入值不一致", year, month, day);
+  else
+    TestStepPass(TEST_STEP, "写后回读一致：20%02d-%02d-%02d", year, month, day);
 }
 
 export testcase DiagTest_ManufacturingDate_Read()

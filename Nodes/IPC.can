@@ -152,6 +152,9 @@ on diagRequest IPC.ECU_Manufacturing_Date_Write
   if(CURRENT_SECURITY_LEVEL==Unlock_1)
   {
     //模拟“写权限通过”，不真正更新数组
+    MANUFACTURING_DATE[0]=(byte)this.GetParameter("Manufacturing_date_Year");
+    MANUFACTURING_DATE[1]=(byte)this.GetParameter("Manufacturing_date_Month");
+    MANUFACTURING_DATE[2]=(byte)this.GetParameter("Manufacturing_date_Day");
      resp.SendPositiveResponse(); 
   }
   else

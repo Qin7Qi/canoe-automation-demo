@@ -1,4 +1,4 @@
-/*@!Encoding:65001*/
+﻿/*@!Encoding:65001*/
 /*
 * Tester.can
 *
@@ -25,6 +25,19 @@ variables
   const long kTIMEOUT              = 4000;
 
   int gUndefinedMsgCheckResult;
+
+  // 周期采样容器：测试串行执行，同一时刻只采一个报文
+  long   gCycMsgId;        // 0=空闲；非 0=当前被测报文 ID
+  double gCycSum;
+  double gCycMin;
+  double gCycMax;
+  double gCycLast;
+  double gCycStart;
+  long   gCycCount;
+
+  // 首次采样前用“等 1 s 看走多少 tick”现场校准，统一换算成毫秒
+  double gTicksPerSecond;
+  int    gDiagCount;          // 只打印前 3 次采样原始值，避免刷屏
 }
 
 /* -------------------------------------------------------------------------
@@ -51,62 +64,27 @@ export testfunction ResetEngineSpeed()
 
 export testcase CheckMsgEngineData()
 {
-  dword lCheckId;
-
-  lCheckId = ChkStart_MsgAbsCycleTimeViolation(
-               EngineData,
-               kMIN_CYCLE_TIME,
-               kMAX_CYCLE_TIME);
-
-  CheckMsgCyc(lCheckId, kMIN_CYCLE_TIME, kMAX_CYCLE_TIME);
+  CheckMsgCyc(EngineData.id, kMIN_CYCLE_TIME, kMAX_CYCLE_TIME);
 }
 
 export testcase CheckMsgVehicledata()
 {
-  dword lCheckId;
-
-  lCheckId = ChkStart_MsgAbsCycleTimeViolation(
-               VehicleData,
-               kMIN_CYCLE_TIME,
-               kMAX_CYCLE_TIME);
-
-  CheckMsgCyc(lCheckId, kMIN_CYCLE_TIME, kMAX_CYCLE_TIME);
+  CheckMsgCyc(VehicleData.id, kMIN_CYCLE_TIME, kMAX_CYCLE_TIME);
 }
 
 export testcase CheckMsgGear_Info()
 {
-  dword lCheckId;
-
-  lCheckId = ChkStart_MsgAbsCycleTimeViolation(
-               Gear_Info,
-               kMIN_CYCLE_TIME,
-               kMAX_CYCLE_TIME);
-
-  CheckMsgCyc(lCheckId, kMIN_CYCLE_TIME, kMAX_CYCLE_TIME);
+  CheckMsgCyc(Gear_Info.id, kMIN_CYCLE_TIME, kMAX_CYCLE_TIME);
 }
 
 export testcase CheckMsgIgnition_Info()
 {
-  dword lCheckId;
-
-  lCheckId = ChkStart_MsgAbsCycleTimeViolation(
-               Ignition_Info,
-               kMIN_CYCLE_TIME,
-               kMAX_CYCLE_TIME);
-
-  CheckMsgCyc(lCheckId, kMIN_CYCLE_TIME, kMAX_CYCLE_TIME);
+  CheckMsgCyc(Ignition_Info.id, kMIN_CYCLE_TIME, kMAX_CYCLE_TIME);
 }
 
 export testcase CheckMsgLight_Info()
 {
-  dword lCheckId;
-
-  lCheckId = ChkStart_MsgAbsCycleTimeViolation(
-               Light_Info,
-               kLIGHT_MIN_CYCLE_TIME,
-               kLIGHT_MAX_CYCLE_TIME);
-
-  CheckMsgCyc(lCheckId, kLIGHT_MIN_CYCLE_TIME, kLIGHT_MAX_CYCLE_TIME);
+  CheckMsgCyc(Light_Info.id, kLIGHT_MIN_CYCLE_TIME, kLIGHT_MAX_CYCLE_TIME);
 }
 
 /* -------------------------------------------------------------------------
@@ -168,6 +146,7 @@ export testcase CheckEngine_Speed()
 {
   dword checkId;  
   // Information for test report.  
+  @Vehicle_Control::Speed_Up = 0;
   @Vehicle_Key::Unlock_Car =1;
   @Vehicle_Key::Car_Driver=0;
   @Vehicle_Key::Key_State=2;
@@ -182,40 +161,192 @@ export testcase CheckEngine_Speed()
   {
     TestStepFail("","Uncorrect Engine Speed Value!");  
   }
+  ChkControl_Destroy(checkId);
 }
+
+/* -------------------------------------------------------------------------
+ *   周期检测（测试串行执行，同一时刻只测一个报文）
+ *
+ *   CheckMsgCyc(报文, 规范下限, 规范上限)
+ *     起检查器 → 打开采样窗口 → 等 4 s → 换算 → 判定 → 销毁
+ *   报文处理块调用 CycleSample_Add(aMsgId)，只统计当前被测报文
+ * ------------------------------------------------------------------------- */
+
+void CycleSample_Start(long aMsgId)
+{
+  // 首次调用时校准时钟：等 1 s，看 timeNow() 前进多少
+  if (gTicksPerSecond <= 0)
+  {
+    double t0;
+    double t1;
+
+    t0 = timeNow();
+    testWaitForTimeout(1000);
+    t1 = timeNow();
+
+    if (t1 > t0)
+    {
+      gTicksPerSecond = t1 - t0;
+      write("[周期采样] 时钟校准：1 s = %.0f tick", gTicksPerSecond);
+    }
+    else
+    {
+      gTicksPerSecond = 1;   // 兜底：按秒处理
+      write("[周期采样] 时钟校准失败，按秒处理");
+    }
+  }
+
+  gCycMsgId = aMsgId;
+  gCycSum   = 0;
+  gCycMin   = 0;
+  gCycMax   = 0;
+  gCycLast  = 0;
+  gCycCount = 0;
+  gCycStart = timeNow();
+}
+
+void CycleSample_Stop()
+{
+  gCycStart = 0;
+  gCycMsgId = 0;
+}
+
+void CycleSample_Add(long aMsgId)
+{
+  double t;
+  double d;
+
+  // 未采样，或不是当前被测报文，直接忽略
+  if (gCycStart <= 0 || aMsgId != gCycMsgId)
+  {
+    return;
+  }
+
+  t = timeNow();
+  if (t < gCycStart)
+  {
+    return;                       // 丢弃窗口前的边界帧
+  }
+
+  if (gCycCount > 0)
+  {
+    d = t - gCycLast;
+    if (d > 0)
+    {
+      if (gCycMin <= 0 || d < gCycMin) gCycMin = d;
+      if (d > gCycMax) gCycMax = d;
+      gCycSum += d;
+
+      // 前 3 次采样打印原始值，便于核对 timeNow() 的实际单位
+      if (gDiagCount < 3)
+      {
+        gDiagCount++;
+        write("[周期采样] id=0x%x t=%.6f last=%.6f d=%.6f",
+              aMsgId, t, gCycLast, d);
+      }
+    }
+  }
+
+  gCycLast = t;
+  gCycCount++;
+}
+
+on message EngineData
+{
+  CycleSample_Add(this.id);
+}
+
+on message VehicleData
+{
+  CycleSample_Add(this.id);
+}
+
+on message Gear_Info
+{
+  CycleSample_Add(this.id);
+}
+
+on message Ignition_Info
+{
+  CycleSample_Add(this.id);
+}
+
+on message Light_Info
+{
+  CycleSample_Add(this.id);
+}
+
 
 /* -------------------------------------------------------------------------
  * 执行一次周期时间检查 周期检测“等待—取统计—判定—销毁”
  * ------------------------------------------------------------------------- */
 
-CheckMsgCyc(dword aCheckId, float aMinCycleTime, float aMaxCycleTime)
+CheckMsgCyc(long aMsgId, float aMinCycleTime, float aMaxCycleTime)
 {
-  long lNumProbes;
-  long lAvgCycleTime;
-  long lMinCycleTime;
-  long lMaxCycleTime;
-  char lBuffer[100];
+  dword aCheckId;
+  long lNumSamples;
+  long lMinSamples;
+  double lMsPerTick;
+  double lAvg;
+  double lMin;
+  double lMax;
+  char lBuffer[200];
 
-  // 等待检测积累数据
+  CycleSample_Start(aMsgId);
+
+  // 起动检查器
+  aCheckId = ChkStart_MsgAbsCycleTimeViolation(aMsgId, aMinCycleTime, aMaxCycleTime);
+
+  // 采样窗口：等 4 s 积累数据
   testWaitForTimeout(kTIMEOUT);
 
-  // 停止检测，冻结数据
+  // 关闭采样窗口，冻结检查器
+  CycleSample_Stop();
   ChkControl_Stop(aCheckId);
 
-  // 查询统计值（double 接收）
-  lAvgCycleTime = ChkQuery_StatProbeIntervalAvg(aCheckId);
-  lMinCycleTime = ChkQuery_StatProbeIntervalMin(aCheckId);
-  lMaxCycleTime = ChkQuery_StatProbeIntervalMax(aCheckId);
+  // tick -> ms
+  if (gTicksPerSecond > 0)
+  {
+    lMsPerTick = 1000.0 / gTicksPerSecond;
+  }
+  else
+  {
+    lMsPerTick = 1000.0;
+  }
+
+  lNumSamples = gCycCount;
+  if (lNumSamples > 1)
+  {
+    lAvg = gCycSum / (lNumSamples - 1) * lMsPerTick;   // tick -> ms
+  }
+  else
+  {
+    lAvg = 0;
+  }
+  lMin = gCycMin * lMsPerTick;
+  lMax = gCycMax * lMsPerTick;
+
+  // 采样数下限：4 s 窗口内理论帧数（窗口 / 最大周期），留 25% 余量
+  lMinSamples = (long)((kTIMEOUT / aMaxCycleTime) * 0.75);
 
   snprintf(lBuffer, elcount(lBuffer),
-           "规范: %.0f~%.0fms | 实测 平均:%.2f 最小:%.2f 最大:%.2f",
+           "规范: %.0f~%.0fms | 样本:%d(阈值%d) | 实测 平均:%.2f 最小:%.2f 最大:%.2f",
            aMinCycleTime, aMaxCycleTime,
-           lAvgCycleTime, lMinCycleTime, lMaxCycleTime);
-  
-  if (ChkQuery_NumEvents(aCheckId) > 0) {
-    TestStepFail("%s", lBuffer);
-  } else {
-    TestStepPass("%s", lBuffer);
+           lNumSamples, lMinSamples,
+           lAvg, lMin, lMax);
+
+  if (lNumSamples < lMinSamples)
+  {
+    TestStepFail("", "样本数不足（报文未持续发送）：样本:%d 阈值:%d | 规范:%.0f~%.0fms",
+                 lNumSamples, lMinSamples, aMinCycleTime, aMaxCycleTime);  
+  }
+  else if (ChkQuery_NumEvents(aCheckId) > 0)
+  {
+    TestStepFail("", lBuffer);
+  }
+  else
+  {
+    TestStepPass("", lBuffer);
   }
 
   // 销毁检测器
