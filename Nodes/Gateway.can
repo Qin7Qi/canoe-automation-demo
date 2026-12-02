@@ -172,7 +172,7 @@ on timer msTVehSpeedDown
    }
 }
 
-发动机转速递减
+//发动机转速递减
 on timer msTEngSpeedDown    
 {
   @Vehicle_Control::Eng_Speed=@Vehicle_Control::Eng_Speed-40;
