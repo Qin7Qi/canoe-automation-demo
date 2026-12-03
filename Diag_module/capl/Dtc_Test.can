@@ -1,0 +1,512 @@
+/*@!Encoding:65001*/
+/*
+ * Dtc_Test.can —— 故障码（DTC）诊断测试
+ *
+ * 覆盖服务：0x14 ClearDiagnosticInformation
+ *           0x19 01 ReportNumberOfDTCByStatusMask
+ *           0x19 02 ReportDTCByStatusMask
+ *
+ * 依赖：Nodes/IPC.can 中的故障存储（P000001~P000003）与三个服务处理块；
+ *       由测试通过系统变量 Diagnosis::Fault_Inject（0=无，1~3 注入）触发故障。
+ *
+ * 用法：可作为独立 XML Test Module 的 CAPL 库；
+ *       XML <preparation> 调用 InitDiagnosisDtc，testcase 用本文件导出的 6 个用例。
+ *       若并入 Diag_Test.can，请删除本文件中重复的辅助函数（DtcDiag_*）。
+ */
+
+includes
+{
+}
+
+variables
+{
+  const dword DTC_SENDING_TIMEOUT  = 20000;
+  const dword DTC_RESPONSE_TIMEOUT = 15000;
+
+  dword gDtcStep;              // 当前测试步骤号
+  char  DTC_STEP[4] = "000";   // 步骤号字符串，写进 TestStep 的 ident
+}
+
+/* =========================================================================
+ * 初始化（由 XML <preparation> 调用）
+ * ========================================================================= */
+export testfunction InitDiagnosisDtc()
+{
+  diagSetTarget("IPC");
+
+  @Vehicle_Key::Unlock_Car = 1;
+  @Vehicle_Key::Car_Driver = 0;
+  @Vehicle_Key::Key_State  = 3;
+
+  // BCM 约 800 ms 后把 Crank 切到 RUN，诊断层与 IL 需要时间就绪
+  testWaitForTimeout(2000);
+}
+
+/* =========================================================================
+ * 诊断辅助
+ * ========================================================================= */
+
+//发请求 → 等发送成功 → 等响应 → 判肯定/否定
+long DtcDiag_SendAndWait(diagRequest * req, char stepName[])
+{
+  long status;
+
+  if (diagSendRequest(req) != 0)
+  {
+    TestStepFail(DTC_STEP, "%s：diagSendRequest 调用失败", stepName);
+    return -2;
+  }
+
+  if (TestWaitForDiagRequestSent(req, DTC_SENDING_TIMEOUT) != 1)
+  {
+    TestStepFail(DTC_STEP, "%s：请求发送失败", stepName);
+    return -2;
+  }
+
+  if (TestWaitForDiagResponse(req, DTC_RESPONSE_TIMEOUT) != 1)
+  {
+    TestStepFail(DTC_STEP, "%s：无响应", stepName);
+    return -3;
+  }
+
+  status = diagGetLastResponseCode(req);
+
+  if (status == -1)
+  {
+    TestStepPass(DTC_STEP, "%s：肯定回应", stepName);
+    return 0;
+  }
+
+  if (status > 0)
+  {
+    TestStepFail(DTC_STEP, "%s：否定响应 0x%.2x", stepName, status);
+    return status;
+  }
+
+  TestStepFail(DTC_STEP, "%s：响应超时", stepName);
+  return -1;
+}
+
+//发请求并断言收到指定 NRC
+long DtcDiag_ExpectNRC(diagRequest * req, long expectedNrc, char stepName[])
+{
+  long status;
+
+  diagSendRequest(req);
+
+  if (TestWaitForDiagRequestSent(req, DTC_SENDING_TIMEOUT) != 1)
+  {
+    TestStepFail(DTC_STEP, "%s：请求发送失败", stepName);
+    return -2;
+  }
+
+  if (TestWaitForDiagResponse(req, DTC_RESPONSE_TIMEOUT) != 1)
+  {
+    TestStepFail(DTC_STEP, "%s：无响应", stepName);
+    return -3;
+  }
+
+  status = diagGetLastResponseCode(req);
+
+  if (status == expectedNrc)
+  {
+    TestStepPass(DTC_STEP, "%s：预期收到 NRC 0x%.2x", stepName, expectedNrc);
+    return 0;
+  }
+
+  if (status == -1)
+  {
+    TestStepFail(DTC_STEP,
+                 "%s：收到肯定响应，预期应为 NRC 0x%.2x", stepName, expectedNrc);
+  }
+  else
+  {
+    TestStepFail(DTC_STEP,
+                 "%s：收到 NRC 0x%.2x，预期为 0x%.2x",
+                 stepName, status, expectedNrc);
+  }
+
+  return 1;
+}
+
+//步骤编号复位/递增（写进 TestStep ident，报告里可定位）
+void DtcDiag_ResetStep()
+{
+  gDtcStep = 0;
+}
+
+void DtcDiag_NextStep()
+{
+  if (gDtcStep < 10)
+  {
+    snprintf(DTC_STEP, elcount(DTC_STEP), "00%d", gDtcStep);
+  }
+  else if (gDtcStep < 100)
+  {
+    snprintf(DTC_STEP, elcount(DTC_STEP), "0%d", gDtcStep);
+  }
+  else
+  {
+    snprintf(DTC_STEP, elcount(DTC_STEP), "%d", gDtcStep);
+  }
+
+  gDtcStep++;
+}
+
+//进入扩展会话（默认 → 扩展）
+long DtcDiag_PrepareExtended()
+{
+  diagRequest IPC.DefaultSession_Start dflt;
+  diagRequest IPC.ExtendedDiagnosticSession_Start ext;
+
+  if (DtcDiag_SendAndWait(dflt, "默认会话") != 0)
+  {
+    return -1;
+  }
+
+  if (DtcDiag_SendAndWait(ext, "扩展会话") != 0)
+  {
+    return -1;
+  }
+
+  return 0;
+}
+
+/* =========================================================================
+ * 故障码辅助
+ * ========================================================================= */
+
+//0x14 清除全部故障
+long Fault_ClearAll()
+{
+  diagRequest IPC.FaultMemory_Clear req;
+  byte grp[3];
+
+  grp[0]=0xFF; grp[1]=0xFF; grp[2]=0xFF;
+  req.SetParameterRaw("GroupOfDtc", grp, elcount(grp));
+  return DtcDiag_SendAndWait(req, "清除故障码(0x14)");
+}
+
+//通过系统变量注入故障：0=无，1~3 对应 P000001~P000003
+void Fault_InjectDtc(int aIndex)
+{
+  @Diagnosis::Fault_Inject = aIndex;
+  testWaitForTimeout(200);
+}
+
+//复位故障环境：注入归零 + 清码 + 等一拍（避免上一条用例的状态残留）
+void Fault_ResetAll()
+{
+  Fault_InjectDtc(0);
+  Fault_ClearAll();
+  testWaitForTimeout(100);
+}
+
+//0x19 01 读故障数量，失败返回 -1
+long Fault_ReadCount(byte aMask)
+{
+  diagRequest IPC.FaultMemory_ReadNumber req;
+  byte mask[1];
+
+  mask[0]=aMask;
+  req.SetParameterRaw("DtcStatusMask", mask, 1);
+  if (DtcDiag_SendAndWait(req, "读取故障数量(0x19 01)") != 0)
+  {
+    return -1;
+  }
+  return (long)diagGetRespParameter(req, "DtcCount");
+}
+
+//0x19 02 读故障列表，返回字节数（失败返回 -1）
+long Fault_ReadList(byte aMask, byte aBuf[], long aMaxLen)
+{
+  diagRequest IPC.FaultMemory_ReadAllIdentified req;
+  byte mask[1];
+  byte code[3];
+  long iter;
+  long i;
+  long len;
+  long rc;
+
+  mask[0]=aMask;
+  req.SetParameterRaw("DtcStatusMask", mask, 1);
+  if (DtcDiag_SendAndWait(req, "读取故障列表(0x19 02)") != 0)
+  {
+    return -1;
+  }
+
+  iter = req.GetRespIterationCount("ListOfDTC");
+  len = 0;
+  for (i = 0; i < iter; i++)
+  {
+    if (len + 4 > aMaxLen)
+    {
+      break;
+    }
+
+    rc = req.GetComplexRespParameterRaw("ListOfDTC", i, "DTC", code, elcount(code));
+    if (rc < 0)
+    {
+      break;
+    }
+
+    aBuf[len]=code[0]; len++;
+    aBuf[len]=code[1]; len++;
+    aBuf[len]=code[2]; len++;
+    aBuf[len]=(byte)req.GetComplexRespParameter("ListOfDTC", i, "StatusOfDtc");
+    len++;
+  }
+
+  return len;
+}
+
+/* =========================================================================
+ * 测试用例
+ * ========================================================================= */
+
+//DIAG-15：清码后读数量应为 0
+export testcase DiagTest_FaultMemory_ClearThenCount()
+{
+  long cnt;
+
+  DtcDiag_ResetStep();
+  DtcDiag_NextStep();
+  TestCaseComment("准备扩展会话");
+
+  if (DtcDiag_PrepareExtended() != 0)
+  {
+    TestStepFail(DTC_STEP, "无法进入扩展会话");
+    return;
+  }
+
+  DtcDiag_NextStep();
+  if (Fault_ClearAll() != 0)
+  {
+    TestStepFail(DTC_STEP, "清除故障码失败");
+    return;
+  }
+
+  DtcDiag_NextStep();
+  cnt = Fault_ReadCount(0x08);
+  if (cnt < 0)
+  {
+    TestStepFail(DTC_STEP, "读取故障数量失败");
+    return;
+  }
+  if (cnt != 0)
+  {
+    TestStepFail(DTC_STEP, "清码后故障数量应为 0，实际 %d", cnt);
+    return;
+  }
+  TestStepPass(DTC_STEP, "清码后故障数量为 0");
+}
+
+//DIAG-16：注入一条故障后读数量应为 1
+export testcase DiagTest_FaultMemory_InjectThenCount()
+{
+  long cnt;
+
+  DtcDiag_ResetStep();
+  DtcDiag_NextStep();
+  TestCaseComment("准备扩展会话");
+
+  if (DtcDiag_PrepareExtended() != 0)
+  {
+    TestStepFail(DTC_STEP, "无法进入扩展会话");
+    return;
+  }
+
+  DtcDiag_NextStep();
+  Fault_ClearAll();
+
+  DtcDiag_NextStep();
+  TestCaseComment("注入 P000002（电源电压过高）");
+  Fault_InjectDtc(2);
+
+  DtcDiag_NextStep();
+  cnt = Fault_ReadCount(0x08);
+  if (cnt != 1)
+  {
+    TestStepFail(DTC_STEP, "注入后故障数量应为 1，实际 %d", cnt);
+  }
+  else
+  {
+    TestStepPass(DTC_STEP, "注入后故障数量为 1");
+  }
+
+  Fault_InjectDtc(0);
+  Fault_ClearAll();
+}
+
+//DIAG-17：按状态掩码读取故障列表
+export testcase DiagTest_FaultMemory_ReadList()
+{
+  long len;
+  byte buf[16];
+
+  DtcDiag_ResetStep();
+  DtcDiag_NextStep();
+  TestCaseComment("准备扩展会话");
+
+  if (DtcDiag_PrepareExtended() != 0)
+  {
+    TestStepFail(DTC_STEP, "无法进入扩展会话");
+    return;
+  }
+
+  DtcDiag_NextStep();
+  Fault_ClearAll();
+
+  DtcDiag_NextStep();
+  TestCaseComment("注入 P000002 后读取列表");
+  Fault_InjectDtc(2);
+
+  DtcDiag_NextStep();
+  len = Fault_ReadList(0x08, buf, elcount(buf));
+  if (len != 4)
+  {
+    TestStepFail(DTC_STEP, "故障列表长度应为 4，实际 %d", len);
+  }
+  else if (buf[0]!=0x00 || buf[1]!=0x00 || buf[2]!=0x02 || buf[3]!=0x29)
+  {
+    TestStepFail(DTC_STEP, "故障码或状态不符：%02X %02X %02X %02X",
+                 buf[0], buf[1], buf[2], buf[3]);
+  }
+  else
+  {
+    TestStepPass(DTC_STEP, "读回 P000002，状态 0x29");
+  }
+
+  Fault_InjectDtc(0);
+  Fault_ClearAll();
+}
+
+//DIAG-18：状态掩码不匹配时列表为空
+export testcase DiagTest_FaultMemory_MaskFilter()
+{
+  long len;
+  long cnt;
+  byte buf[16];
+
+  DtcDiag_ResetStep();
+  DtcDiag_NextStep();
+  TestCaseComment("准备扩展会话");
+
+  if (DtcDiag_PrepareExtended() != 0)
+  {
+    TestStepFail(DTC_STEP, "无法进入扩展会话");
+    return;
+  }
+
+  DtcDiag_NextStep();
+  Fault_ResetAll();
+
+  DtcDiag_NextStep();
+  Fault_InjectDtc(2);
+
+  DtcDiag_NextStep();
+  TestCaseComment("确认注入生效：数量应为 1");
+  cnt = Fault_ReadCount(0x08);
+  if (cnt != 1)
+  {
+    TestStepFail(DTC_STEP, "注入未生效，数量=%d", cnt);
+    return;
+  }
+  TestStepPass(DTC_STEP, "注入生效，数量=1");
+
+  DtcDiag_NextStep();
+  TestCaseComment("用 0x04（保留位）过滤，应无匹配");
+  len = Fault_ReadList(0x04, buf, elcount(buf));
+  if (len != 0)
+  {
+    TestStepFail(DTC_STEP, "掩码 0x04 不应匹配任何故障，实际 %d 字节", len);
+  }
+  else
+  {
+    TestStepPass(DTC_STEP, "掩码 0x04 无匹配，列表为空");
+  }
+
+  Fault_InjectDtc(0);
+  Fault_ClearAll();
+}
+
+//DIAG-19：清码后再读列表应为空
+export testcase DiagTest_FaultMemory_ClearThenList()
+{
+  long len;
+  long cnt;
+  byte buf[16];
+
+  DtcDiag_ResetStep();
+  DtcDiag_NextStep();
+  TestCaseComment("准备扩展会话");
+
+  if (DtcDiag_PrepareExtended() != 0)
+  {
+    TestStepFail(DTC_STEP, "无法进入扩展会话");
+    return;
+  }
+
+  DtcDiag_NextStep();
+  Fault_ResetAll();
+
+  DtcDiag_NextStep();
+  Fault_InjectDtc(2);
+
+  DtcDiag_NextStep();
+  TestCaseComment("清除后读列表");
+  if (Fault_ClearAll() != 0)
+  {
+    TestStepFail(DTC_STEP, "清除故障码失败");
+    return;
+  }
+
+  DtcDiag_NextStep();
+  TestCaseComment("确认清码生效：数量应为 0");
+  cnt = Fault_ReadCount(0x08);
+  if (cnt != 0)
+  {
+    TestStepFail(DTC_STEP, "清码后数量应为 0，实际 %d", cnt);
+    return;
+  }
+  TestStepPass(DTC_STEP, "清码生效，数量=0");
+
+  DtcDiag_NextStep();
+  len = Fault_ReadList(0x08, buf, elcount(buf));
+  if (len != 0)
+  {
+    TestStepFail(DTC_STEP, "清码后故障列表应为空，实际 %d 字节", len);
+  }
+  else
+  {
+    TestStepPass(DTC_STEP, "清码后故障列表为空");
+  }
+
+  Fault_InjectDtc(0);
+}
+
+//DIAG-20：非法组清除应返回 NRC 0x22
+export testcase DiagTest_FaultMemory_InvalidGroup()
+{
+  diagRequest IPC.FaultMemory_Clear req;
+  byte grp[3];
+
+  DtcDiag_ResetStep();
+  DtcDiag_NextStep();
+  TestCaseComment("准备扩展会话");
+
+  if (DtcDiag_PrepareExtended() != 0)
+  {
+    TestStepFail(DTC_STEP, "无法进入扩展会话");
+    return;
+  }
+
+  DtcDiag_NextStep();
+  TestCaseComment("用非法组 00 00 01 清除，期望 NRC 0x22");
+  grp[0]=0x00; grp[1]=0x00; grp[2]=0x01;
+  req.SetParameterRaw("GroupOfDtc", grp, elcount(grp));
+  DtcDiag_ExpectNRC(req, 0x22, "非法组清除");
+
+  // 收尾：确保故障存储是空的
+  Fault_ClearAll();
+}

@@ -24,6 +24,7 @@
     <variant name="DID">活动会话与 DID 读取</variant>
     <variant name="Negative">负面响应测试</variant>
     <variant name="Tester">从 Tester.can 面板逻辑迁移而来的测试</variant>
+    <variant name="DTC">故障码读写（0x19 / 0x14）</variant>
   </variants>
 
   <preparation>
@@ -141,6 +142,40 @@
                   title="DIAG-14: 电源电压读数"
                   ident="DIAG-14"
                   variants="DID All"/>
+  </testgroup>
+
+  <testgroup title="Fault Memory" ident="D7">
+    <description>故障码读写：0x19 读数量/列表，0x14 按组清除</description>
+
+    <capltestcase name="DiagTest_FaultMemory_ClearThenCount"
+                  title="DIAG-15: 清码后读取故障数量"
+                  ident="DIAG-15"
+                  variants="DTC All"/>
+
+    <capltestcase name="DiagTest_FaultMemory_InjectThenCount"
+                  title="DIAG-16: 注入故障后读取数量"
+                  ident="DIAG-16"
+                  variants="DTC All"/>
+
+    <capltestcase name="DiagTest_FaultMemory_ReadList"
+                  title="DIAG-17: 按状态掩码读取故障列表"
+                  ident="DIAG-17"
+                  variants="DTC All"/>
+
+    <capltestcase name="DiagTest_FaultMemory_MaskFilter"
+                  title="DIAG-18: 状态掩码不匹配时不返回故障"
+                  ident="DIAG-18"
+                  variants="DTC All"/>
+
+    <capltestcase name="DiagTest_FaultMemory_ClearThenList"
+                  title="DIAG-19: 清码后读取列表为空"
+                  ident="DIAG-19"
+                  variants="DTC All"/>
+     
+    <capltestcase name="DiagTest_FaultMemory_InvalidGroup"
+                  title="DIAG-20: 非法组清除返回 NRC 0x22"
+                  ident="DIAG-20"
+                  variants="DTC Negative All"/>
   </testgroup>
 
 </testmodule>

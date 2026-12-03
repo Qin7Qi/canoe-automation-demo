@@ -1,6 +1,6 @@
 """顺序执行多个 XML Test Module 的最小启动脚本。
 
-默认顺序执行 Diag_Test 和 Tester；也可用 --module 只跑其中一个。
+默认顺序执行 Tester 和 Diag_Test；也可用 --module 只跑其中一个。
 
 运行前提：必须先进入工程根目录（或 pytests 目录），再执行脚本。
 """
@@ -28,7 +28,6 @@ MODULES = {
 
 
 def main():
-    print("测试轮询git")
     parser = argparse.ArgumentParser(description="顺序启动 CANoe 并运行 XML Test Module")
     parser.add_argument(
         "--module",
@@ -242,9 +241,28 @@ def wait_until(condition, timeout_s, label):
 def wait_for_finish(module, report_path, timeout_s):
     """等待测试模块执行结束。
 
-    优先看 module.State；如果 State 不可用，等报告文件生成且非空。
+    两段式等待，避免 Start() 后立刻采样到 State == 0 被误判为“已完成”：
+      1) 最多 30 秒等模块进入运行态（State != 0，或报告文件已出现）；
+      2) 再等模块回到 State == 0（或报告非空），直到总超时。
     """
     deadline = time.time() + timeout_s
+
+    started = False
+    start_deadline = min(deadline, time.time() + 30)
+    while time.time() < start_deadline:
+        try:
+            if int(module.State) != 0:
+                started = True
+                break
+        except Exception:
+            if os.path.isfile(report_path) and os.path.getsize(report_path) > 0:
+                started = True
+                break
+        time.sleep(0.2)
+
+    if not started:
+        print(f"    警告: 30 秒内未观察到运行态（{module.Name}），按已完成处理")
+
     while time.time() < deadline:
         try:
             state = int(module.State)
@@ -253,7 +271,8 @@ def wait_for_finish(module, report_path, timeout_s):
         except Exception:
             if os.path.isfile(report_path) and os.path.getsize(report_path) > 0:
                 return
-        time.sleep(1)
+        time.sleep(0.5)
+
     raise RuntimeError(f"等待测试完成超时（{timeout_s} 秒）: {module.Name}")
 
 

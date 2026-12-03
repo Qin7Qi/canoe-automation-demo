@@ -1,4 +1,4 @@
-﻿/*@!Encoding:65001*/
+/*@!Encoding:65001*/
 includes
 {
 }
@@ -30,6 +30,12 @@ variables
   //前 IL 状态：0=停发，1=发
   int busflag=0;  
 
+  //===== 故障存储（DTC）：P000001 / P000002 / P000003 =====
+  const int kDtcMax = 3;
+  byte gDtcCode[3][3];      // ISO 14229-1 三字节 DTC
+  byte gDtcStatus[3];       // 0=无故障；非 0=状态字节
+  int  gDtcCount;           // 当前故障条数
+
 }
 
 
@@ -39,6 +45,7 @@ on preStart
 {
   ILControlInit(); 
   ILControlStop();  
+  Dtc_Init();          // 初始化故障码表
 }
 
 //诊断会话置为默认会话
@@ -480,5 +487,195 @@ on diagRequest IPC.HardReset_Reset
 }
 
 //////////////////////////////////////////////////Hard Reset///////////////////////////////////////////
+
+//////////////////////////////////////////////////Fault Memory/////////////////////////////////////////
+
+//故障码表初始化：P000001 / P000002 / P000003（三字节 DTC）
+void Dtc_Init()
+{
+  gDtcCode[0][0]=0x00; gDtcCode[0][1]=0x00; gDtcCode[0][2]=0x01;
+  gDtcCode[1][0]=0x00; gDtcCode[1][1]=0x00; gDtcCode[1][2]=0x02;
+  gDtcCode[2][0]=0x00; gDtcCode[2][1]=0x00; gDtcCode[2][2]=0x03;
+  Dtc_ClearAll();
+}
+
+//清空全部故障
+void Dtc_ClearAll()
+{
+  int i;
+  for(i=0;i<elcount(gDtcStatus);i++)
+  {
+    gDtcStatus[i]=0;
+  }
+  gDtcCount=0;
+}
+
+//置位一条故障（aStatus 为状态字节，bit3=Confirmed）
+void Dtc_Set(int aIndex, byte aStatus)
+{
+  if(aIndex<0 || aIndex>=elcount(gDtcStatus))
+  {
+    return;
+  }
+  if(gDtcStatus[aIndex]==0)
+  {
+    gDtcCount++;
+  }
+  gDtcStatus[aIndex]=aStatus;
+}
+
+//按状态掩码统计条数
+int Dtc_CountByMask(byte aMask)
+{
+  int i;
+  int n;
+  n=0;
+  for(i=0;i<elcount(gDtcStatus);i++)
+  {
+    if(gDtcStatus[i]!=0 && (gDtcStatus[i] & aMask)!=0)
+    {
+      n++;
+    }
+  }
+  return n;
+}
+
+//按状态掩码把 [DTC(3B)+Status(1B)] 拼进缓冲区，返回字节数
+int Dtc_BuildList(byte aMask, byte aBuf[], int aMaxLen)
+{
+  int i;
+  int len;
+  len=0;
+  for(i=0;i<elcount(gDtcStatus);i++)
+  {
+    if(gDtcStatus[i]!=0 && (gDtcStatus[i] & aMask)!=0)
+    {
+      if(len+4>aMaxLen)
+      {
+        break;
+      }
+      aBuf[len]=gDtcCode[i][0]; len++;
+      aBuf[len]=gDtcCode[i][1]; len++;
+      aBuf[len]=gDtcCode[i][2]; len++;
+      aBuf[len]=gDtcStatus[i];  len++;
+    }
+  }
+  return len;
+}
+
+//故障注入：0=无，1~3 对应 P000001~P000003（由测试通过系统变量触发）
+on sysvar_update Diagnosis::Fault_Inject
+{
+  if(@this==1)
+  {
+    Dtc_Set(0,0x29);
+  }
+  else if(@this==2)
+  {
+    Dtc_Set(1,0x29);
+  }
+  else if(@this==3)
+  {
+    Dtc_Set(2,0x29);
+  }
+}
+
+//0x14 ClearDiagnosticInformation：按组清除，当前只支持 FF FF FF（全部）
+on diagRequest IPC.FaultMemory_Clear
+{
+  diagResponse this resp;
+  byte grp[3];
+
+  this.GetParameterRaw("GroupOfDtc", grp, elcount(grp));
+  if(grp[0]==0xFF && grp[1]==0xFF && grp[2]==0xFF)
+  {
+    Dtc_ClearAll();
+    resp.SendPositiveResponse();
+  }
+  else
+  {
+    resp.SendNegativeResponse(0x22);
+  }
+}
+
+//0x19 01：按状态掩码读故障数量
+on diagRequest IPC.FaultMemory_ReadNumber
+{
+  diagResponse this resp;
+  byte mask;
+  byte cnt[2];
+  int n;
+
+  mask=(byte)this.GetParameter("DtcStatusMask");
+  n=Dtc_CountByMask(mask);
+
+  cnt[0]=(byte)(n>>8);
+  cnt[1]=(byte)(n & 0xFF);
+
+  resp.SetParameter("DtcStatusAvailabilityMask",0x79);
+  resp.SetParameter("DtcFormatIdentifier",0x01);
+  resp.SetParameterRaw("DtcCount",cnt,elcount(cnt));
+  resp.SendPositiveResponse();
+}
+
+//0x19 02：按状态掩码读故障列表
+on diagRequest IPC.FaultMemory_ReadAllIdentified
+{
+  diagResponse this resp;
+  byte mask;
+  byte buf[16];
+  int len;
+
+  mask=(byte)this.GetParameter("DtcStatusMask");
+  len=Dtc_BuildList(mask,buf,elcount(buf));
+
+  diagResize(resp, 3+len);
+  resp.SetParameter("DtcAvailabilityMask",0x79);
+  if(len>0)
+  {
+    resp.SetParameterRaw("ListOfDTC",buf,len);
+  }
+  resp.SendPositiveResponse();
+}
+
+
+//////////////////////////////////////////////////临时验证：局部变量/////////////////////////////////////////
+
+//写法 A：初始化写在声明处，只在第一次调用时执行
+int Demo_DeclInit()
+{
+  int v = 0;
+  v++;
+  return v;
+}
+
+//写法 B：初始化写在函数体内，每次调用都执行
+int Demo_BodyInit()
+{
+  int v;
+  v = 0;
+  v++;
+  return v;
+}
+
+//测量运行时按小写 v，连续按几次看 Write 窗口
+on key 'v'
+{
+  int a1, a2, a3;
+  int b1, b2, b3;
+
+  a1=Demo_DeclInit();
+  a2=Demo_DeclInit();
+  a3=Demo_DeclInit();
+
+  b1=Demo_BodyInit();
+  b2=Demo_BodyInit();
+  b3=Demo_BodyInit();
+
+  write("[验证] 声明处初始化 (int v = 0)  : %d, %d, %d", a1, a2, a3);
+  write("[验证] 函数体内清零 (int v; v=0) : %d, %d, %d", b1, b2, b3);
+}
+
+
 
 //////////////////////////////////////////////////////Diagnosis/////////////////////////////////////////////////////////

@@ -1,4 +1,4 @@
-﻿/*@!Encoding:65001*/
+/*@!Encoding:65001*/
 /*
  * DiagnosisTest_Lib.can
  *
@@ -739,8 +739,10 @@ void ByteArrayToStr(byte data[], dword dataLen, char outStr[], dword outStrSize)
 }
 dword ByteArrayToValueLE(byte data[], dword dataLen)
 {
-  dword value = 0;
+  dword value;
   dword i;
+
+  value = 0;
 
   // 最多拼 4 字节（dword 是 32 位）
   if (dataLen > 4) dataLen = 4;
@@ -752,9 +754,10 @@ dword ByteArrayToValueLE(byte data[], dword dataLen)
 }
 dword ByteArrayToValueBE(byte data[], dword dataLen)
 {
-  dword value = 0;
+  dword value;
   dword i;
 
+  value = 0;
   if (dataLen > 4) dataLen = 4;
 
   for (i = 0; i < dataLen; i++) {
